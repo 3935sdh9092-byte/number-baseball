@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>둘이 하는 숫자야구</title>
+<style>
+:root{--paper:#fbfaf6;--card:#fff;--tx:#1f2937;--sub:#8a94a3;--pk:#2563eb;--ln:#dfe5ee;--ok:#2563eb;--bad:#8a94a3}
+*{box-sizing:border-box}
+body{margin:0;background-color:var(--paper);background-image:repeating-linear-gradient(to bottom,transparent 0,transparent 31px,#e3e9f3 31px,#e3e9f3 32px);color:var(--tx);font-family:system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;font-size:16px;display:flex;justify-content:center;min-height:100vh}
+main{width:100%;max-width:440px;padding:26px 16px 48px 34px;position:relative;margin-left:0}
+main::before{content:"";position:fixed;top:0;bottom:0;left:max(20px,calc(50% - 202px));width:2px;background:#bcd0f7}
+h1{font-size:22px;margin:0 0 2px;font-weight:800;letter-spacing:-.3px}
+h1::after{content:"";display:block;width:44px;height:4px;background:var(--pk);border-radius:2px;margin-top:8px}
+.card{background:var(--card);border:1px solid var(--ln);border-radius:12px;padding:14px 16px;margin:16px 0;box-shadow:0 1px 0 rgba(0,0,0,.03),0 6px 16px -10px rgba(37,99,235,.25)}
+input,textarea{width:100%;font-size:17px;padding:11px 12px;border-radius:10px;border:1px solid var(--ln);background:#fff;color:var(--tx);margin:6px 0;font-family:inherit}
+input:focus,textarea:focus{outline:2px solid #bcd0f7;border-color:var(--pk)}
+input.num{text-align:center;letter-spacing:8px;font-size:24px;font-weight:700}
+textarea{height:76px;font-size:14px}
+button{width:100%;font-size:16px;font-weight:700;padding:12px;border:0;border-radius:10px;background:var(--pk);color:#fff;margin-top:6px;font-family:inherit}
+button:active{opacity:.85}
+button.ghost{background:transparent;color:var(--sub);border:1px solid var(--ln);font-weight:500;font-size:14px}
+.sub{color:var(--sub);font-size:13px;margin:4px 0}
+.step{font-weight:800;margin:2px 0 4px;font-size:16px;color:var(--tx)}
+.step::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--pk);margin-right:8px;vertical-align:1px}
+.row{display:flex;justify-content:space-between;align-items:center;padding:9px 0;border-bottom:1px solid var(--ln)}
+.row:last-child{border:0}
+.g{font-size:20px;letter-spacing:5px;font-weight:700;font-variant-numeric:tabular-nums}
+.who{font-size:12px;color:var(--pk);font-weight:600}
+.s{color:var(--ok);font-weight:800}.b{color:#f59e0b;font-weight:800}.o{color:var(--bad);font-weight:700}
+.banner{text-align:center;font-size:19px;font-weight:800;padding:8px}
+.err{color:#dc2626;font-size:13px;min-height:16px;margin-top:4px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.col h4{margin:0 0 4px;font-size:13px;color:var(--pk)}
+.cell{padding:7px 0;border-bottom:1px solid var(--ln)}
+.cell:last-child{border:0}
+.cell .g{font-size:19px}
+.cell .r{font-size:13px;margin-top:1px}
+.pill{display:inline-block;font-size:12px;color:var(--sub);border:1px solid var(--ln);border-radius:20px;padding:2px 10px;margin-bottom:6px}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+</head>
+<body>
+<main>
+<h1>⚾ 둘이 하는 숫자야구</h1>
+<div class="sub">같은 방 코드를 입력하면 같이 할 수 있는 5자리 숫자야구</div>
+<div id="app"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const app=$("app");
+const BROKER="wss://broker.hivemq.com:8884/mqtt";
+const valid=s=>/^\d{5}$/.test(s)&&new Set(s).size===5;
+const esc=t=>String(t).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const lsGet=k=>{try{return localStorage.getItem(k)||""}catch(e){return ""}};
+const lsSet=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
+const lsDel=k=>{try{localStorage.removeItem(k)}catch(e){}};
+function judge(sec,g){let s=0,b=0;for(let i=0;i<5;i++){if(g[i]===sec[i])s++;else if(sec.includes(g[i]))b++;}return{s,b};}
+
+let code="",client=null,connected=false,mine=null,secret=null,peers={},joinedAt=0;
+const topicOf=id=>"nbaseball-v1/"+code+"/"+id;
+
+function persist(){lsSet("nb2-"+code,JSON.stringify({mine,secret}));}
+function pub(){
+  persist();
+  if(!client||!mine)return;
+  const o={name:mine.name,t:mine.t,r:mine.r,ready:mine.ready,gs:mine.gs,judged:mine.judged};
+  if(mine.sec)o.sec=mine.sec;
+  client.publish(topicOf(mine.id),JSON.stringify(o),{retain:true,qos:1});
+}
+function players(){
+  const all=[{id:mine.id,t:mine.t,me:true}];
+  for(const id in peers)all.push({id,t:peers[id].t||0,me:false});
+  all.sort((a,b)=>a.t-b.t||(a.id<b.id?-1:1));
+  return all.slice(0,2);
+}
+function opp(){
+  const p=players();
+  if(!p.some(x=>x.me))return {full:true};
+  const o=p.find(x=>!x.me);
+  return o?{id:o.id,...peers[o.id]}:null;
+}
+function over(o){
+  if(!o||o.full||o.r!==mine.r)return null;
+  if(mine.gs.some((g,i)=>o.judged&&o.judged[i]&&o.judged[i].s===5))return "win";
+  if(mine.judged.some(x=>x&&x.s===5))return "lose";
+  return null;
+}
+function sync(){
+  const o=opp();
+  if(!o||o.full)return;
+  if(o.r>mine.r){mine.r=o.r;mine.ready=false;mine.gs=[];mine.judged=[];mine.sec=null;secret=null;pub();return;}
+  if(o.r<mine.r||!secret)return;
+  let ch=false;
+  (o.gs||[]).forEach((g,i)=>{if(mine.judged[i]===undefined){mine.judged[i]=judge(secret,g);ch=true;}});
+  if(!mine.sec&&over(o)){mine.sec=secret;ch=true;}
+  if(ch)pub();
+}
+
+function lobby(msg){
+  app.innerHTML=`<div class="card">
+  <div class="sub">내 이름</div><input id="nm" maxlength="8" placeholder="예: 다히" value="${esc(lsGet("nb-name"))}">
+  <div class="sub">방 코드 (둘이 같은 코드를 입력해요)</div><input id="rc" maxlength="20" placeholder="예: dahi-love-0412" value="${esc(lsGet("nb-room"))}">
+  <div class="sub">남들과 안 겹치게 길고 특별한 코드를 쓰세요</div>
+  <button id="go">입장하기</button><div class="err" id="er">${esc(msg||"")}</div></div>`;
+  $("go").onclick=join;
+}
+function join(){
+  const n=$("nm").value.trim(),c=$("rc").value.trim().toLowerCase().replace(/[^a-z0-9가-힣_-]/g,"");
+  if(!n||c.length<4){$("er").textContent="이름과 방 코드(4자 이상)를 입력해줘!";return;}
+  if(typeof mqtt==="undefined"){$("er").textContent="연결 라이브러리를 불러오지 못했어요. 인터넷을 확인하고 새로고침해줘!";return;}
+  lsSet("nb-name",n);lsSet("nb-room",c);code=c;peers={};
+  let saved=null;try{saved=JSON.parse(lsGet("nb2-"+c)||"null");}catch(e){}
+  if(saved&&saved.mine&&saved.mine.name===n){mine=saved.mine;secret=saved.secret||null;}
+  else{mine={id:Math.random().toString(36).slice(2,10),name:n,t:Date.now(),r:0,ready:false,gs:[],judged:[]};secret=null;}
+  mine.name=n;
+  client=mqtt.connect(BROKER,{clean:true,reconnectPeriod:2000,connectTimeout:8000});
+  client.on("connect",()=>{connected=true;client.subscribe("nbaseball-v1/"+code+"/+",{qos:1});pub();render();});
+  client.on("close",()=>{connected=false;render();});
+  client.on("message",(t,m)=>{
+    const id=t.split("/").pop();if(id===mine.id)return;
+    const txt=m.toString();
+    if(!txt)delete peers[id];else{try{peers[id]=JSON.parse(txt);}catch(e){return;}}
+    sync();render();
+  });
+  render();
+}
+function leave(){
+  if(!confirm("방에서 나갈까요? 이 게임 기록이 지워져요."))return;
+  try{client.publish(topicOf(mine.id),"",{retain:true,qos:1},()=>client.end(true));}catch(e){}
+  lsDel("nb2-"+code);client=null;mine=null;secret=null;peers={};
+  lobby();
+}
+function cell(g,r){
+  const res=!r?'<span class="sub">결과 대기</span>':(r.s===0&&r.b===0?'<span class="o">아웃</span>':`<span class="s">${r.s}S</span> <span class="b">${r.b}B</span>`);
+  return `<div class="cell"><div class="g">${esc(g)}</div><div class="r">${res}</div></div>`;
+}
+function render(){
+  if(!mine)return;
+  const o=opp();
+  let h=`<div class="pill">방 ${esc(code)} · 나: ${esc(mine.name)} ${connected?"· 🟢 연결됨":"· ⚪ 연결 중…"}</div>`;
+  if(o&&o.full){
+    h+=`<div class="card"><div class="banner">이미 두 명이 쓰는 방이에요</div><div class="sub">다른 방 코드로 들어가줘!</div></div>`;
+  }else if(!o){
+    h+=`<div class="card"><div class="banner">상대를 기다리는 중… 💌</div><div class="sub">남친에게 방 코드 <b>${esc(code)}</b>를 알려주고 입장하라고 해줘!</div></div>`;
+  }else if(o.r<mine.r||(o.r===mine.r&&!mine.ready&&false)){
+    h+=`<div class="card"><div class="banner">${esc(o.name)} 님 준비 중… ⏳</div></div>`;
+  }else if(!mine.ready){
+    h+=`<div class="card"><div class="step">나만 아는 숫자 5개 정하기</div><div class="sub">서로 다른 숫자 5개 (0 가능)</div>
+    <input class="num" id="sec" inputmode="numeric" maxlength="5" type="password" placeholder="•••••">
+    <button id="sb">정했어!</button><div class="err" id="er"></div></div>`;
+  }else if(!o.ready){
+    h+=`<div class="card"><div class="banner">${esc(o.name)} 님이 숫자 정하는 중… ⏳</div></div>`;
+  }else{
+    const ov=over(o);
+    if(ov){
+      h+=`<div class="card"><div class="banner">${ov==="win"?"🎉 내가 이겼어!!":"😭 "+esc(o.name)+" 님이 이겼어요"}</div>
+      <div class="sub">내 숫자: <b>${esc(secret||"")}</b> · ${esc(o.name)} 숫자: <b>${esc(o.sec||"…")}</b></div>
+      <button id="re">한 판 더!</button></div>`;
+    }else{
+      const first=mine.t<o.t||(mine.t===o.t&&mine.id<o.id);
+      const myTurn=mine.gs.length===(o.gs||[]).length?first:!first;
+      if(myTurn)h+=`<div class="card"><div class="banner">🔥 내 차례!</div>
+        <input class="num" id="gu" inputmode="numeric" maxlength="5" placeholder="12345">
+        <button id="gb">추측하기</button><div class="err" id="er"></div></div>`;
+      else h+=`<div class="card"><div class="banner">${esc(o.name)} 님 차례… ⏳</div></div>`;
+    }
+    const n=Math.max(mine.gs.length,(o.gs||[]).length);
+    if(n){
+      let L="",R="";
+      for(let i=n-1;i>=0;i--){
+        L+=mine.gs[i]?cell(mine.gs[i],o.judged&&o.judged[i]):`<div class="cell">&nbsp;</div>`;
+        R+=(o.gs||[])[i]?cell(o.gs[i],mine.judged[i]):`<div class="cell">&nbsp;</div>`;
+      }
+      h+=`<div class="card"><div class="cols"><div class="col"><h4>나의 추측 → 결과</h4>${L}</div><div class="col"><h4>${esc(o.name)}의 추측 → 결과</h4>${R}</div></div></div>`;
+    }
+  }
+  h+=`<button class="ghost" id="lv">방 나가기</button>`;
+  const keep=document.activeElement&&document.activeElement.id,val=keep&&$(keep)?$(keep).value:"";
+  app.innerHTML=h;
+  if(keep&&$(keep)&&val)$(keep).value=val;
+  if($("sb"))$("sb").onclick=()=>{const v=$("sec").value;if(!valid(v)){$("er").textContent="서로 다른 숫자 5개여야 해요!";return;}secret=v;mine.ready=true;pub();sync();render();};
+  if($("gb"))$("gb").onclick=doGuess;
+  if($("gu"))$("gu").addEventListener("keydown",e=>{if(e.key==="Enter")doGuess()});
+  if($("re"))$("re").onclick=()=>{const o2=opp();mine.r=Math.max(mine.r,o2&&o2.r||0)+1;mine.ready=false;mine.gs=[];mine.judged=[];mine.sec=null;secret=null;pub();render();};
+  $("lv").onclick=leave;
+}
+function doGuess(){
+  const v=$("gu").value;
+  if(!valid(v)){$("er").textContent="서로 다른 숫자 5개를 넣어줘!";return;}
+  mine.gs=[...mine.gs,v];pub();render();
+}
+lobby();
+</script>
+</body>
+</html>

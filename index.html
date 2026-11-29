@@ -57,7 +57,8 @@ const lsSet=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
 const lsDel=k=>{try{localStorage.removeItem(k)}catch(e){}};
 function judge(sec,g){let s=0,b=0;for(let i=0;i<5;i++){if(g[i]===sec[i])s++;else if(sec.includes(g[i]))b++;}return{s,b};}
 
-let code="",client=null,connected=false,mine=null,secret=null,peers={},joinedAt=0;
+let code="",client=null,connected=false,mine=null,secret=null,peers={},adopting=false;
+function hid(n){let h=5381;for(const c of n)h=((h<<5)+h+c.charCodeAt(0))>>>0;return "u"+h.toString(36);}
 const topicOf=id=>"nbaseball-v1/"+code+"/"+id;
 
 function persist(){lsSet("nb2-"+code,JSON.stringify({mine,secret}));}
@@ -112,18 +113,29 @@ function join(){
   lsSet("nb-name",n);lsSet("nb-room",c);code=c;peers={};
   let saved=null;try{saved=JSON.parse(lsGet("nb2-"+c)||"null");}catch(e){}
   if(saved&&saved.mine&&saved.mine.name===n){mine=saved.mine;secret=saved.secret||null;}
-  else{mine={id:Math.random().toString(36).slice(2,10),name:n,t:Date.now(),r:0,ready:false,gs:[],judged:[]};secret=null;}
+  else{mine={id:hid(n),name:n,t:Date.now(),r:0,ready:false,gs:[],judged:[]};secret=null;adopting=true;}
   mine.name=n;
   client=mqtt.connect(BROKER,{clean:true,reconnectPeriod:2000,connectTimeout:8000});
-  client.on("connect",()=>{connected=true;client.subscribe("nbaseball-v1/"+code+"/+",{qos:1});pub();render();});
+  client.on("connect",()=>{connected=true;client.subscribe("nbaseball-v1/"+code+"/+",{qos:1});if(adopting)setTimeout(()=>{if(adopting){adopting=false;pub();render();}},1000);else pub();render();});
   client.on("close",()=>{connected=false;render();});
   client.on("message",(t,m)=>{
-    const id=t.split("/").pop();if(id===mine.id)return;
+    const id=t.split("/").pop();
+    if(id===mine.id){
+      if(adopting){adopting=false;const txt0=m.toString();if(txt0){try{const d=JSON.parse(txt0);mine.t=d.t||mine.t;mine.r=(d.r||0)+1;}catch(e){}}pub();sync();render();}
+      return;
+    }
     const txt=m.toString();
     if(!txt)delete peers[id];else{try{peers[id]=JSON.parse(txt);}catch(e){return;}}
     sync();render();
   });
   render();
+}
+function clearRoom(){
+  if(!confirm("이 방의 모든 기록이 지워져요. 비울까요?"))return;
+  const ids=Object.keys(peers);
+  ids.forEach(id=>client.publish(topicOf(id),"",{retain:true,qos:1}));
+  peers={};mine.t=Date.now();mine.r=0;mine.ready=false;mine.gs=[];mine.judged=[];mine.sec=null;secret=null;
+  setTimeout(()=>{pub();render();},300);
 }
 function leave(){
   if(!confirm("방에서 나갈까요? 이 게임 기록이 지워져요."))return;
@@ -140,7 +152,7 @@ function render(){
   const o=opp();
   let h=`<div class="pill">방 ${esc(code)} · 나: ${esc(mine.name)} ${connected?"· 🟢 연결됨":"· ⚪ 연결 중…"}</div>`;
   if(o&&o.full){
-    h+=`<div class="card"><div class="banner">이미 두 명이 쓰는 방이에요</div><div class="sub">다른 방 코드로 들어가줘!</div></div>`;
+    h+=`<div class="card"><div class="banner">이미 두 명이 쓰는 방이에요</div><div class="sub">내가 만든 방인데 못 들어오는 거라면, 이름을 예전과 똑같이 입력했는지 확인해줘! 아니면 아래 버튼으로 방을 비울 수 있어요.</div><button id="clr">이 방 비우고 다시 시작</button></div>`;
   }else if(!o){
     h+=`<div class="card"><div class="banner">상대를 기다리는 중… 💌</div><div class="sub">남친에게 방 코드 <b>${esc(code)}</b>를 알려주고 입장하라고 해줘!</div></div>`;
   }else if(o.r<mine.r||(o.r===mine.r&&!mine.ready&&false)){
@@ -169,8 +181,8 @@ function render(){
     if(n){
       let L="",R="";
       for(let i=n-1;i>=0;i--){
-        L+=mine.gs[i]?cell(mine.gs[i],o.judged&&o.judged[i]):`<div class="cell">&nbsp;</div>`;
-        R+=(o.gs||[])[i]?cell(o.gs[i],mine.judged[i]):`<div class="cell">&nbsp;</div>`;
+        L+=mine.gs[i]?cell(mine.gs[i],o.judged&&o.judged[i]):`<div class="cell" style="visibility:hidden"><div class="g">0</div><div class="r">.</div></div>`;
+        R+=(o.gs||[])[i]?cell(o.gs[i],mine.judged[i]):`<div class="cell" style="visibility:hidden"><div class="g">0</div><div class="r">.</div></div>`;
       }
       h+=`<div class="card"><div class="cols"><div class="col"><h4>나의 추측 → 결과</h4>${L}</div><div class="col"><h4>${esc(o.name)}의 추측 → 결과</h4>${R}</div></div></div>`;
     }
@@ -183,6 +195,7 @@ function render(){
   if($("gb"))$("gb").onclick=doGuess;
   if($("gu"))$("gu").addEventListener("keydown",e=>{if(e.key==="Enter")doGuess()});
   if($("re"))$("re").onclick=()=>{const o2=opp();mine.r=Math.max(mine.r,o2&&o2.r||0)+1;mine.ready=false;mine.gs=[];mine.judged=[];mine.sec=null;secret=null;pub();render();};
+  if($("clr"))$("clr").onclick=clearRoom;
   $("lv").onclick=leave;
 }
 function doGuess(){
